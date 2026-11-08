@@ -2542,6 +2542,10 @@ TRACKED_REPO_PATHS = [
     "LICENSE", "extension", "deploy", "tools",
 ]
 _UPDATE_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+# 由部署平台（Dokploy 等）按镜像发布时设为 0：一键升级会把上游仓库代码写进运行中的容器，
+# 覆盖本仓库的改动，且与平台部署的版本脱节。此时更新须在部署平台重新构建。
+SELF_UPDATE = os.environ.get("MUSE2API_SELF_UPDATE", "1").strip() != "0"
+SELF_UPDATE_OFF_MSG = "在线升级已关闭（MUSE2API_SELF_UPDATE=0）：本服务由部署平台管理，请在部署平台重新部署以更新。"
 
 
 def _read_env_key(key: str) -> str:
@@ -2609,6 +2613,19 @@ def _check_update_sync(force: bool = False) -> dict:
     """检测 GitHub 官方仓库 (czg86389-hub/muse2api) 是否有新版本或新提交。
     默认缓存 90 秒，防止频繁刷新触发 GitHub API 速率限制。"""
     now = time.time()
+    if not SELF_UPDATE:
+        local_ver_obj = _read_local_version()
+        return {
+            "managed": True,
+            "repo_url": REPO_URL,
+            "local_version": str(local_ver_obj.get("version") or ""),
+            "has_update": False,
+            "up_to_date": True,
+            "highlights": list(local_ver_obj.get("highlights") or []),
+            "highlights_en": list(local_ver_obj.get("highlights_en") or []),
+            "recent_commits": [],
+            "checked_at": int(now),
+        }
     if not force and _UPDATE_CACHE["data"] and (now - _UPDATE_CACHE["ts"]) < 90:
         return _UPDATE_CACHE["data"]
 
@@ -2808,6 +2825,8 @@ async def admin_check_update(force: bool = False):
 @app.post("/admin/repo/pull")
 async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
     """一键从 GitHub 官方仓库拉取最新更新并自动平滑重启服务。"""
+    if not SELF_UPDATE:
+        raise HTTPException(409, SELF_UPDATE_OFF_MSG)
     res = await asyncio.to_thread(_upgrade_from_github_sync)
     restart = payload.get("restart", True) if isinstance(payload, dict) else True
     if restart:
@@ -2825,6 +2844,8 @@ async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
 @app.post("/admin/repo/push")
 async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
     """维护者专用：将当前节点核心代码推送到 GitHub 仓库（自动过滤 .env 与 data 目录）。"""
+    if not SELF_UPDATE:
+        raise HTTPException(409, SELF_UPDATE_OFF_MSG)
     msg = (payload.get("message") or "").strip() or f"chore: sync update ({time.strftime('%Y-%m-%d %H:%M:%S')})"
     new_token = (payload.get("github_token") or "").strip()
     if new_token:

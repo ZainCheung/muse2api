@@ -2273,6 +2273,18 @@ function dismissUpdateBanner(){
 async function loadRepoStatus(force){
   try{
     let s = await api('/admin/update/check' + (force ? '?force=true' : ''));
+    if (s.managed){
+      _lastRepoStatus = s;
+      $('repoBadge').className = 'badge mute';
+      $('repoBadge').textContent = `v${s.local_version || ''} · 由部署平台管理`;
+      $('btnRepoTop').classList.remove('updpill-alert');
+      $('btnRepoTop').innerHTML = `📦 <span id="repoTopTxt">v${esc(s.local_version || '')}</span>`;
+      $('repoStatusDesc').textContent = '在线升级已关闭：本服务由部署平台构建发布，请在部署平台重新部署以更新。';
+      if ($('repoCommitsBox')) $('repoCommitsBox').innerHTML = '';
+      $('updateBanner').classList.remove('show');
+      ['btnRepoPull', 'btnBannerUpgrade'].forEach(id => { if ($(id)) $(id).style.display = 'none'; });
+      return;
+    }
     // 若服务端网络无法直连 GitHub API，则由用户浏览器端直接请求 GitHub API 兜底检测
     if (!s.remote_sha){
       try{
