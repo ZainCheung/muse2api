@@ -977,9 +977,24 @@ class MuseEngine:
         "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
+        "  var wrapper = el.querySelector('[data-hatch-video-wrapper]');"
+        "  if(!wrapper && el.hasAttribute && el.hasAttribute('data-hatch-video-wrapper')) wrapper=el;"
+        "  var vName = '';"
+        "  el.querySelectorAll('[aria-label]').forEach(function(n){"
+        "    if(vName) return;"
+        "    var mm=(n.getAttribute('aria-label')||'').match(/[^\\s\"']+\\.(?:mp4|webm|mov)\\b/i);"
+        "    if(mm) vName=mm[0];"
+        "  });"
+        "  if(!vName && wrapper){"
+        "    var wm=(wrapper.getAttribute('aria-label')||'').match(/[^\\s\"']+\\.(?:mp4|webm|mov)\\b/i);"
+        "    if(wm) vName=wm[0];"
+        "  }"
         "  var isVid = (tid || '').includes('video') || !!v;"
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
+        "  if(!src && wrapper){"
+        "    src = wrapper.getAttribute('data-hatch-video-poster') || '';"
+        "  }"
         "  if(src && !seen.has(src)){"
         "    seen.add(src);"
         "    list.push({"
@@ -987,6 +1002,8 @@ class MuseEngine:
         "      hasVideo: !!v,"
         "      hasImg: !!img,"
         "      src: src,"
+        "      vName: vName,"
+        "      videoWrapper: !!wrapper,"
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
@@ -1154,15 +1171,20 @@ class MuseEngine:
                 has_video = bool(a.get("hasVideo"))
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
+                v_name = (a.get("vName") or "").lower()
+                has_wrapper = bool(a.get("videoWrapper"))
                 if expect == "video":
                     # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
                     # primary = v || img 会退回封面 img，src/w/h 全是静帧。
-                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
+                    # 2026-12 起 muse 改成懒加载视频卡：卡片内只有 poster，真 <video>
+                    # 只在点开查看器后才挂载，卡片 aria-label 里带 *.mp4 文件名。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
+                        or v_name.endswith((".mp4", ".webm", ".mov"))
+                        or has_wrapper
                     )
                 else:
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
@@ -1173,6 +1195,8 @@ class MuseEngine:
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
+                v_name = (att.get("vName") or "").lower()
+                has_wrapper = bool(att.get("videoWrapper"))
                 w = att.get("w", 0) or 0
                 h = att.get("h", 0) or 0
                 # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
@@ -1182,6 +1206,12 @@ class MuseEngine:
                     )
                 else:
                     check_src = src
+                if (expect == "video" and not check_src
+                        and (v_name or has_wrapper)
+                        and src and src not in baseline_sources):
+                    # 懒加载视频卡：poster blob 是"新结果"的唯一可识别来源，
+                    # 成品由 _generate_attached 点开查看器后取回。
+                    return att
                 if check_src and check_src not in baseline_sources:
                     if w > 0 and h > 0:
                         return att
@@ -1522,6 +1552,107 @@ class MuseEngine:
             time.sleep(2)
         raise MuseGenerationError(f"未能取回生成结果: {last}")
 
+    # ---------------- 视频查看器 ----------------
+    # muse.ai 2026-12 起聊天气泡里的视频结果只剩一张懒加载卡片（poster 是 blob 图，
+    # data-hatch-video-wrapper 带 aria-label="Open animated video *.mp4"）。真正的
+    # <video src="blob:..."> 要在点开卡片后的全屏查看器里才挂载，这里模拟点击取回。
+    _CLOSE_VIEWER_JS = (
+        "(function(){var t=document.activeElement||document.body;"
+        "['keydown','keyup'].forEach(function(k){t.dispatchEvent(new KeyboardEvent(k,"
+        "{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));});return 1;})()"
+    )
+    _OPEN_VIDEO_JS = r"""(function(src, name){
+      var box=null;
+      if(src){
+        var img=[...document.querySelectorAll('img')].find(function(m){
+          return (m.currentSrc||m.src||'')===src;});
+        if(img) box=img.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
+      }
+      if(!box && name){
+        var boxes=[...document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]')];
+        box=boxes.find(function(n){
+          return [...n.querySelectorAll('[aria-label]')].some(function(l){
+            return (l.getAttribute('aria-label')||'').indexOf(name)>=0;});}) || null;
+      }
+      if(!box) return 'no-card';
+      var b=box.querySelector('[data-hatch-video-wrapper]')
+        || box.querySelector('button,[role=button]') || box;
+      if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
+      b.click(); return 'clicked';
+    })(%s, %s)"""
+    _VIEWER_VIDEO_JS = r"""(function(poster, baseline){
+      var base=new Set(baseline||[]);
+      var best=null, bestRank=-1;
+      document.querySelectorAll('video').forEach(function(v){
+        var s=v.currentSrc||v.src||'';
+        if(!s||base.has(s)) return;
+        if(v.getAttribute('data-hatch-media-owner')==='avatar-layer') return;
+        if(!(v.videoWidth>0)||!(v.videoHeight>0)) return;
+        if((v.readyState||0)<2) return;
+        var inViewer=!!v.closest('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox=true]');
+        var isPoster=!!poster&&(v.getAttribute('poster')||'')===poster;
+        if(!inViewer&&!isPoster) return;
+        var area=v.videoWidth*v.videoHeight;
+        var rank=(isPoster?1e12:0)+area;
+        if(rank>bestRank){
+          bestRank=rank;
+          best={src:s,w:v.videoWidth,h:v.videoHeight,area:area};
+        }
+      });
+      return best?JSON.stringify(best):'';
+    })(%s, %s)"""
+
+    def _close_viewer(self):
+        try:
+            self.page.js(self._CLOSE_VIEWER_JS)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _video_srcs(self) -> list[str]:
+        try:
+            raw = self.page.js(
+                "JSON.stringify([...document.querySelectorAll('video')]"
+                ".map(function(v){return v.currentSrc||v.src||'';}).filter(Boolean))")
+            return json.loads(raw) if raw else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _open_video_viewer(self, att: dict, timeout: float = 25.0) -> dict | None:
+        """点开懒加载视频卡，返回查看器里已就绪的 {src, w, h}；失败返回 None。"""
+        self._close_viewer()
+        time.sleep(0.5)
+        baseline = self._video_srcs()
+        poster = att.get("src") or ""
+        name = att.get("vName") or ""
+        try:
+            opened = self.page.js(self._OPEN_VIDEO_JS % (json.dumps(poster), json.dumps(name)))
+        except Exception as exc:  # noqa: BLE001
+            opened = "error: %s" % type(exc).__name__
+        if opened != "clicked":
+            log.warning("视频卡没能点开（%s），无法进入查看器", opened)
+            return None
+        best, stable = None, 0
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                raw = self.page.js(self._VIEWER_VIDEO_JS % (
+                    json.dumps(poster), json.dumps(baseline)))
+                cur = json.loads(raw) if raw else None
+            except Exception:  # noqa: BLE001
+                cur = None
+            if not cur:
+                continue
+            if best and cur["src"] == best["src"]:
+                stable += 1
+            else:
+                best, stable = cur, 0
+            if stable >= 2:     # 同一视频连续两次就绪：元数据已加载
+                break
+        if not best:
+            log.warning("视频查看器里没有出现可用的 <video>")
+        return best
+
     # ---------------- 下载兜底 ----------------
     def _download_fallback(self, src: str, timeout: int = 180) -> str | None:
         directory = self.download_dir
@@ -1827,10 +1958,47 @@ class MuseEngine:
 
             data = mime = url = None
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
-            try:
-                data, mime, url = self.extract_bytes(selected_src, expect=expect)
-            except Exception:  # noqa: BLE001
-                self._debug_dump("extract-fail")
+            out_w, out_h = att.get("w"), att.get("h")
+            lazy_video = (
+                expect == "video"
+                and not att.get("vSrc")
+                and bool(att.get("vName") or att.get("videoWrapper"))
+                and not (att.get("src") or "").endswith((".mp4", ".webm", ".mov"))
+            )
+            if lazy_video:
+                # 卡片可能比视频编码完成先出现：查看器取不到或取字节失败就关掉重试，
+                # 直到总超时；绝不能降级把 poster 静帧当成品交付。
+                viewed, data, mime, url = None, None, None, None
+                while time.monotonic() < deadline:
+                    if stop_event is not None and stop_event.is_set():
+                        raise MuseGenerationError("任务已取消")
+                    viewed = self._open_video_viewer(
+                        att, timeout=min(25.0, max(2.0, deadline - time.monotonic())))
+                    if not viewed:
+                        self._close_viewer()
+                        time.sleep(3)
+                        continue
+                    try:
+                        data, mime, url = self.extract_bytes(viewed["src"], expect=expect)
+                    except Exception:  # noqa: BLE001
+                        data = mime = url = None
+                    finally:
+                        self._close_viewer()   # blob 只在查看器打开期间可取
+                    if data:
+                        selected_src = viewed["src"]
+                        out_w, out_h = viewed.get("w"), viewed.get("h")
+                        break
+                    self._debug_dump("extract-fail")
+                    log.warning("视频查看器取字节失败，重新打开查看器重试")
+                    time.sleep(1)
+                if not data:
+                    self._debug_dump("no-video-viewer")
+                    raise MuseGenerationError("检测到视频结果卡，但查看器里没有出现可用的视频")
+            else:
+                try:
+                    data, mime, url = self.extract_bytes(selected_src, expect=expect)
+                except Exception:  # noqa: BLE001
+                    self._debug_dump("extract-fail")
 
             if data and hashlib.sha256(data).hexdigest() in upload_hashes:
                 log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
@@ -1839,6 +2007,9 @@ class MuseEngine:
                 continue
 
             if data:
+                sniffed = _sniff_mime(data)
+                if sniffed:
+                    mime = sniffed
                 ext = self._pick_ext(mime, url, expect)
                 name = f"{uuid.uuid4().hex}{ext}"
                 dst = os.path.join(self.cfg.media_dir, name)
@@ -1850,7 +2021,7 @@ class MuseEngine:
                 return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                         "kind": kind,
                         "via": "blob", "attachment": att.get("tid"),
-                        "w": att.get("w"), "h": att.get("h")}
+                        "w": out_w, "h": out_h}
 
             path = self._download_fallback(selected_src)
             if not path:
@@ -1879,12 +2050,12 @@ class MuseEngine:
     @staticmethod
     def _pick_ext(mime: str, url: str, expect: str) -> str:
         m = (mime or "").lower()
-        for key, ext in (("mp4", ".mp4"), ("webm", ".webm"), ("png", ".png"),
-                         ("jpeg", ".jpg"), ("jpg", ".jpg"), ("webp", ".webp"),
-                         ("gif", ".gif")):
+        for key, ext in (("mp4", ".mp4"), ("webm", ".webm"), ("quicktime", ".mov"),
+                         ("png", ".png"), ("jpeg", ".jpg"), ("jpg", ".jpg"),
+                         ("webp", ".webp"), ("gif", ".gif")):
             if key in m:
                 return ext
-        for e in (".mp4", ".webm", ".png", ".jpg", ".webp"):
+        for e in (".mp4", ".webm", ".mov", ".png", ".jpg", ".webp"):
             if e in (url or "").lower():
                 return e
         return ".mp4" if expect == "video" else ".png"
